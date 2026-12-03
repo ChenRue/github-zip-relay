@@ -1,0 +1,8 @@
+# macOS
+.DS_Store
+
+# 本地依赖与构建产物
+node_modules
+.vercel
+.edgeone
+dist

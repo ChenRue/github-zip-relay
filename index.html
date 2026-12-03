@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GitHub 仓库压缩包中转</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --card: #141a2e;
+    --line: #26304d;
+    --text: #e8edf9;
+    --muted: #8b96b3;
+    --brand: #4f7cff;
+    --ok: #2ecc8f;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    padding: 48px 20px 72px;
+    background: radial-gradient(1000px 500px at 50% -10%, #1b2a5c 0%, var(--bg) 60%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 26px; margin: 0 0 8px; letter-spacing: .5px; }
+  .sub { color: var(--muted); font-size: 14px; margin: 0 0 28px; line-height: 1.7; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 22px;
+    margin-bottom: 18px;
+  }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 0 0 6px; }
+  .field { margin-bottom: 16px; }
+  input, select {
+    width: 100%;
+    padding: 11px 13px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: #0f1526;
+    color: var(--text);
+    font-size: 14px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--brand); }
+  .row { display: flex; gap: 12px; }
+  .row > * { flex: 1; }
+  button {
+    width: 100%;
+    padding: 12px;
+    border: 0;
+    border-radius: 9px;
+    background: var(--brand);
+    color: #fff;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { filter: brightness(1.08); }
+  .result { display: none; margin-top: 18px; }
+  .result.show { display: block; }
+  .link {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    background: #0f1526;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 10px 12px;
+  }
+  .link a {
+    flex: 1;
+    color: #9dbaff;
+    font-size: 13px;
+    word-break: break-all;
+    text-decoration: none;
+  }
+  .copy {
+    flex: 0 0 auto;
+    padding: 6px 12px;
+    font-size: 12px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    width: auto;
+  }
+  .copy.done { color: var(--ok); border-color: var(--ok); }
+  .hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; line-height: 1.7; }
+  code {
+    background: #0f1526;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 1px 5px;
+    font-size: 12px;
+    color: #c9d6ff;
+  }
+  ul { margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; line-height: 2; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>GitHub 仓库压缩包中转</h1>
+  <p class="sub">
+    通过 EdgeOne 边缘节点回源 codeload.github.com，把仓库打包下载变成自己的加速链接。
+    只支持公开仓库，结果按 commit 缓存。
+  </p>
+
+  <div class="card">
+    <div class="field">
+      <label for="repo">仓库（owner/repo 或 GitHub 链接）</label>
+      <input id="repo" placeholder="TencentEdgeOne/pages-templates" autocomplete="off" />
+    </div>
+    <div class="row">
+      <div class="field">
+        <label for="ref">分支 / 标签 / commit（留空为默认分支）</label>
+        <input id="ref" placeholder="main" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="format">格式</label>
+        <select id="format">
+          <option value="zip">zip</option>
+          <option value="tar.gz">tar.gz</option>
+        </select>
+      </div>
+    </div>
+    <button id="go">生成下载链接</button>
+
+    <div class="result" id="result">
+      <div class="link">
+        <a id="out" href="#" target="_blank" rel="noopener"></a>
+        <button class="copy" id="copy">复制</button>
+      </div>
+      <p class="hint">直接粘贴到浏览器地址栏或 wget / curl 即可下载。</p>
+    </div>
+  </div>
+
+  <div class="card">
+    <label>接口规则</label>
+    <p class="hint">
+      <code>/gh/&lt;owner&gt;/&lt;repo&gt;[/&lt;ref&gt;]</code>，可选后缀 <code>.zip</code> / <code>.tar.gz</code>；
+      也支持 <code>/gh?repo=owner/repo&amp;ref=main&amp;format=zip</code>。
+    </p>
+    <ul>
+      <li><code>/gh/TencentEdgeOne/pages-templates</code> —— 默认分支 zip</li>
+      <li><code>/gh/TencentEdgeOne/pages-templates/main</code> —— 指定分支</li>
+      <li><code>/gh/facebook/react/v18.3.1.tar.gz</code> —— 指定标签 tar.gz</li>
+      <li><code>/gh/facebook/react/feat/new-hooks</code> —— 分支名带斜杠</li>
+    </ul>
+  </div>
+</div>
+
+<script>
+  const repoInput = document.getElementById('repo');
+  const refInput = document.getElementById('ref');
+  const formatSelect = document.getElementById('format');
+  const result = document.getElementById('result');
+  const out = document.getElementById('out');
+  const copyBtn = document.getElementById('copy');
+
+  function buildLink() {
+    const raw = repoInput.value.trim().replace(/^https?:\/\/(www\.)?github\.com\//i, '').replace(/\/+$/, '');
+    if (!raw) {
+      repoInput.focus();
+      return null;
+    }
+    const ref = refInput.value.trim().replace(/^\/+|\/+$/g, '');
+    const format = formatSelect.value;
+
+    let path = '/gh/' + raw.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+    if (ref) path += '/' + ref.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+    if (format === 'tar.gz') path += '.tar.gz';
+    return location.origin + path;
+  }
+
+  document.getElementById('go').addEventListener('click', () => {
+    const link = buildLink();
+    if (!link) return;
+    out.textContent = link;
+    out.href = link;
+    result.classList.add('show');
+    copyBtn.classList.remove('done');
+    copyBtn.textContent = '复制';
+  });
+
+  copyBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(out.textContent);
+      copyBtn.textContent = '已复制';
+      copyBtn.classList.add('done');
+    } catch {
+      out.select?.();
+    }
+  });
+</script>
+</body>
+</html>
