@@ -464,7 +464,7 @@
   <header>
     <h1 class="page__title">GitHub 仓库压缩包中转</h1>
     <p class="page__sub u-text-sm u-text-muted">
-      通过 EdgeOne 边缘节点回源 codeload.github.com，把仓库打包下载变成自己的加速链接。
+      输入仓库与分支，生成 GitHub 源码包的直接下载链接。
       只支持公开仓库，结果按 commit 缓存。
     </p>
   </header>
@@ -474,7 +474,7 @@
     <form class="form" id="form" novalidate>
       <div class="field" data-field="repo">
         <label class="field__label" for="repo">仓库</label>
-        <input class="control" id="repo" name="repo" type="text" placeholder="TencentEdgeOne/pages-templates"
+        <input class="control" id="repo" name="repo" type="text" placeholder="facebook/react"
                autocomplete="off" spellcheck="false" aria-invalid="false"
                aria-describedby="repo-hint repo-error" />
         <p class="field__hint u-text-xs u-text-muted" id="repo-hint">支持 owner/repo 或 GitHub 链接，粘贴 /tree/&lt;分支&gt; 链接会自动带上分支。</p>
@@ -534,24 +534,20 @@
         </div>
         <p class="notice notice--danger" id="origin-notice" role="note" hidden>
           <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-          <span>当前是本地文件预览，链接缺少域名前缀；部署到 EdgeOne Pages 后即为完整地址。</span>
+          <span>当前是本地文件预览，链接缺少域名前缀，部署后即为完整地址。</span>
         </p>
-        <p class="field__hint u-text-xs u-text-muted">直接粘贴到浏览器地址栏或 wget / curl 即可下载。</p>
+        <p class="field__hint u-text-xs u-text-muted" id="link-hint">直接粘贴到浏览器地址栏或 wget / curl 即可下载。</p>
       </div>
     </div>
   </section>
 
   <section class="card" aria-labelledby="api-title">
     <h2 class="card__title" id="api-title">接口规则</h2>
-    <p class="field__hint u-text-xs u-text-muted">
-      <code>/gh/&lt;owner&gt;/&lt;repo&gt;[/&lt;ref&gt;]</code>，可选后缀 <code>.zip</code> / <code>.tar.gz</code>；
-      也支持 <code>/gh?repo=owner/repo&amp;ref=main&amp;format=zip</code>。
-    </p>
     <ul class="rules u-text-xs u-text-muted">
-      <li><code>/gh/TencentEdgeOne/pages-templates</code> —— 默认分支 zip</li>
-      <li><code>/gh/TencentEdgeOne/pages-templates/main</code> —— 指定分支</li>
-      <li><code>/gh/facebook/react/v18.3.1.tar.gz</code> —— 指定标签 tar.gz</li>
-      <li><code>/gh/facebook/react/feat/new-hooks</code> —— 分支名带斜杠</li>
+      <li><code>/d/facebook/react</code> —— 默认分支 zip</li>
+      <li><code>/d/facebook/react/main</code> —— 指定分支</li>
+      <li><code>/d/facebook/react/v18.3.1.tar.gz</code> —— 指定标签 tar.gz</li>
+      <li><code>/d/facebook/react/feat/new-hooks</code> —— 分支名带斜杠</li>
     </ul>
   </section>
 </main>
@@ -565,8 +561,10 @@
 
   const els = {
     form: $('#form'),
+    submit: $('#submit'),
     repo: $('#repo'),
     ref: $('#ref'),
+    linkHint: $('#link-hint'),
     repoField: $('[data-field="repo"]'),
     refField: $('[data-field="ref"]'),
     formatValue: $('#format-value'),
@@ -628,7 +626,7 @@
 
   function parseRepo(raw) {
     const value = stripSource(raw);
-    if (!value) return { error: '请输入仓库地址，例如 TencentEdgeOne/pages-templates' };
+    if (!value) return { error: '请输入仓库地址，例如 facebook/react' };
     const segments = value.split('/').filter(Boolean);
     if (segments.length < 2) return { error: '仓库格式应为 owner/repo' };
     const owner = segments[0];
@@ -662,7 +660,7 @@
     clearFieldError(els.refField);
 
     const format = els.formatValue.dataset.value || 'zip';
-    let path = '/gh/' + [parsed.owner, parsed.repo].map(encodeURIComponent).join('/');
+    let path = '/d/' + [parsed.owner, parsed.repo].map(encodeURIComponent).join('/');
     if (ref) {
       path += '/' + ref.split('/').filter(Boolean).map(encodeURIComponent).join('/');
     }
@@ -670,16 +668,53 @@
     return path;
   }
 
-  function generate() {
+  /* ---------- 签名：页面每次生成都向服务端取新签名 ---------- */
+  async function signPath(path) {
+    const response = await fetch('/d/sign', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ path }),
+    });
+    if (!response.ok) throw new Error('sign failed');
+    const data = await response.json();
+    return data.token || '';
+  }
+
+  let signing = false;
+
+  async function generate() {
+    if (signing) return;
+
     const path = buildPath();
     if (!path) return;
 
     const origin = location.origin && location.origin !== 'null' ? location.origin : '';
-    const full = origin + path;
+    let token = '';
+
+    if (origin) {
+      signing = true;
+      els.submit.disabled = true;
+      els.submit.textContent = '生成中';
+      try {
+        token = await signPath(path);
+      } catch (error) {
+        showToast('danger', '签名失败，请检查网络后重试');
+        return;
+      } finally {
+        signing = false;
+        els.submit.disabled = false;
+        els.submit.textContent = '生成下载链接';
+      }
+    }
+
+    const full = origin + path + (token ? '?token=' + token : '');
     els.out.textContent = full;
     els.out.href = origin ? full : '#';
     els.out.title = full;
     els.originNotice.hidden = Boolean(origin);
+    els.linkHint.textContent = token
+      ? '链接带签名，10 分钟内有效；过期或刷新页面后重新生成即可重新签名。'
+      : '直接粘贴到浏览器地址栏或 wget / curl 即可下载。';
     els.result.classList.add('is-open');
     els.copyLabel.textContent = '复制';
     els.copy.disabled = false;

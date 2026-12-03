@@ -1,13 +1,9 @@
 /**
  * GitHub 仓库压缩包中转（EdgeOne Pages Functions）
  *
- * 路由：/gh/<owner>/<repo>[/<ref>]
- * 例：
- *   /gh/TencentEdgeOne/pages-templates              → 默认分支 zip
- *   /gh/TencentEdgeOne/pages-templates/main         → 指定分支
- *   /gh/facebook/react/v18.3.1.tar.gz               → 指定 tag，tar.gz
- *   /gh/facebook/react/feat/new-hooks               → 分支名带斜杠
- *   /gh?repo=owner/repo&ref=main&format=zip         → query 形式
+ * 路由：
+ *   /d/<owner>/<repo>[/<ref>][.zip|.tar.gz]          路径形式
+ *   /d?url=<完整 GitHub 链接>&token=<访问密钥>      查询形式，只接受 url 与 token
  */
 
 const UPSTREAM = 'https://codeload.github.com';
@@ -18,14 +14,98 @@ const CACHE_TTL = 86400;
 const CACHE_CONTROL = `public, max-age=${CACHE_TTL}, stale-while-revalidate=604800`;
 
 const USAGE = {
-  pattern: '/gh/<owner>/<repo>[/<ref>][.zip|.tar.gz]',
+  pattern: '/d/<owner>/<repo>[/<ref>][.zip|.tar.gz]',
+  query: '/d?url=<完整 GitHub 链接>&token=<访问密钥>',
   examples: [
-    '/gh/TencentEdgeOne/pages-templates',
-    '/gh/TencentEdgeOne/pages-templates/main',
-    '/gh/facebook/react/v18.3.1.tar.gz',
-    '/gh?repo=facebook/react&ref=main&format=zip',
+    '/d/facebook/react',
+    '/d/facebook/react/main',
+    '/d/facebook/react/v18.3.1.tar.gz',
+    '/d?url=https://github.com/facebook/react/tree/main&token=<访问密钥>',
   ],
 };
+
+/** 签名有效期（秒），过期后需重新到 /d/sign 取新签名 */
+const SIGN_TTL = 600;
+
+async function hmacHex(secret, message) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const buffer = await crypto.subtle.sign('HMAC', key, encoder.encode(message));
+  return Array.from(new Uint8Array(buffer)).map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function createToken(secret, path) {
+  const exp = Math.floor(Date.now() / 1000) + SIGN_TTL;
+  const signature = await hmacHex(secret, `${path}|${exp}`);
+  return { token: `${exp}.${signature}`, exp };
+}
+
+async function verifyToken(secret, path, token) {
+  const parts = String(token).split('.');
+  if (parts.length !== 2) return false;
+  const exp = Number(parts[0]);
+  if (!Number.isFinite(exp) || exp * 1000 < Date.now()) return false;
+  const expected = await hmacHex(secret, `${path}|${parts[0]}`);
+  return expected === parts[1];
+}
+
+/** token 有两种：固定密钥（脚本用）、带时效的签名（页面用），返回 null 表示放行 */
+async function checkAccess(context, url) {
+  const secret = (context.env && context.env.RELAY_TOKEN) || '';
+  if (!secret) return null;
+
+  const token = (url.searchParams.get('token') || '').trim();
+  if (token === secret) return null;
+  if (token && await verifyToken(secret, url.pathname, token)) return null;
+
+  return json(
+    {
+      error: '缺少或过期的 token',
+      hint: '页面会自动到 /d/sign 取签名；脚本直接带固定密钥：&token=<RELAY_TOKEN>',
+      usage: USAGE,
+    },
+    401,
+  );
+}
+
+/** POST /d/sign：为页面签发带时效的链接 token，body 为 { "path": "/d/owner/repo" } */
+export async function onSign(context) {
+  const { request } = context;
+
+  if (request.method !== 'POST') {
+    return new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST' } });
+  }
+
+  const url = new URL(request.url);
+  const secret = (context.env && context.env.RELAY_TOKEN) || '';
+
+  let path = (url.searchParams.get('path') || '').trim();
+  if (!path) {
+    try {
+      const body = await request.json();
+      path = String((body && body.path) || '').trim();
+    } catch (error) {
+      path = '';
+    }
+  }
+
+  if (!path.startsWith('/d/')) {
+    return json({ error: 'path 必须是 /d/ 开头的下载路径', usage: USAGE }, 400);
+  }
+
+  if (!secret) {
+    return json({ token: '', exp: 0, ttl: 0, signed: false });
+  }
+
+  const { token, exp } = await createToken(secret, path);
+  return json({ token, exp, ttl: SIGN_TTL, signed: true });
+}
 
 function json(data, status = 200) {
   return new Response(`${JSON.stringify(data, null, 2)}\n`, {
@@ -45,8 +125,45 @@ function safeDecode(value) {
   }
 }
 
+/** 去掉协议、github.com 域名、.git 后缀、query 与 hash */
+function stripHost(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^git@github\.com:/i, '')
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+    .replace(/^[^/]*github\.com\//i, '')
+    .split(/[?#]/)[0]
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
+}
+
+/** 拆出 owner / repo / ref，兼容 /tree、/blob、/commit、/releases/tag 形式 */
+function parseRepoString(raw) {
+  const parts = stripHost(raw).split('/').filter(Boolean);
+  const verb = (parts[2] || '').toLowerCase();
+  let ref = parts.slice(2).join('/');
+
+  if (verb === 'tree' || verb === 'blob' || verb === 'commit' || verb === 'commits') {
+    ref = parts.slice(3).join('/');
+  } else if (verb === 'releases' && (parts[3] || '').toLowerCase() === 'tag') {
+    ref = parts.slice(4).join('/');
+  }
+
+  return { owner: parts[0] || '', repo: parts[1] || '', ref };
+}
+
+/** 去掉 /d 挂载前缀 */
+function stripMount(pathname) {
+  const path = pathname.replace(/^\/+/, '');
+  if (path === 'd') return '';
+  if (path.startsWith('d/')) return path.slice(2);
+  const index = path.indexOf('/d/');
+  return index >= 0 ? path.slice(index + 3) : path;
+}
+
 /**
  * 解析出 { owner, repo, ref, format }，非法输入直接抛错由调用方转成 400。
+ * 查询参数只认 url；格式只能写在路径尾。
  */
 function parseTarget(url) {
   const query = url.searchParams;
@@ -54,33 +171,23 @@ function parseTarget(url) {
   let repo = '';
   let ref = '';
 
-  const repoParam = (query.get('repo') || '').trim();
-  if (repoParam) {
-    const normalized = repoParam
-      .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
-      .replace(/^\/+|\/+$/g, '');
-    const parts = normalized.split('/').filter(Boolean);
-    owner = parts[0] || '';
-    repo = parts[1] || '';
-    ref = parts.slice(2).join('/');
+  const source = (query.get('url') || '').trim();
+  if (source) {
+    const parsed = parseRepoString(source);
+    owner = parsed.owner;
+    repo = parsed.repo;
+    ref = parsed.ref;
   } else {
-    // 从 /gh/... 之后取路径，兼容函数被挂在其它前缀下的情况
-    let path = url.pathname;
-    const mount = path.indexOf('/gh/');
-    path = mount >= 0 ? path.slice(mount + 3) : path;
-
-    const segments = path.split('/').filter(Boolean).map(safeDecode);
+    // 去掉 /d 挂载前缀，兼容函数被挂在其它前缀下的情况
+    const segments = stripMount(url.pathname).split('/').filter(Boolean).map(safeDecode);
     owner = segments[0] || '';
     repo = segments[1] || '';
     ref = segments.slice(2).join('/');
   }
 
-  if (query.get('ref')) ref = query.get('ref').trim();
+  let format = '';
 
-  let format = (query.get('format') || '').toLowerCase().replace(/^\./, '');
-  if (format === 'tar' || format === 'tgz') format = 'tar.gz';
-
-  // 支持把格式写在路径尾部：/gh/owner/repo/main.zip、/gh/owner/repo.tar.gz
+  // 支持把格式写在路径尾部：/d/owner/repo/main.zip、/d/owner/repo.tar.gz
   const stripSuffix = (value) => {
     if (/\.tar\.gz$/i.test(value)) {
       format = format || 'tar.gz';
@@ -98,7 +205,7 @@ function parseTarget(url) {
   format = format || 'zip';
 
   if (!owner || !repo) {
-    throw new Error('缺少仓库名，用法：/gh/<owner>/<repo>[/<ref>]');
+    throw new Error('缺少仓库名，用法：/d/<owner>/<repo>[/<ref>] 或 /d?url=<完整 GitHub 链接>&token=<访问密钥>');
   }
   if (!NAME_RE.test(owner) || !NAME_RE.test(repo) || owner === '.' || owner === '..' || repo === '.' || repo === '..') {
     throw new Error('仓库名不合法');
@@ -171,6 +278,9 @@ export async function onRequest(context) {
   }
 
   const url = new URL(request.url);
+
+  const denied = await checkAccess(context, url);
+  if (denied) return denied;
 
   let target;
   try {
