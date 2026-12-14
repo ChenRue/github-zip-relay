@@ -27,14 +27,6 @@ const USAGE = {
 /** 签名有效期（秒），过期后需重新到 /d/sign 取新签名 */
 const SIGN_TTL = 600;
 
-/** 访问密钥托管在 kv-manager：/v1/<KV_APPID>/relay_token，改密钥不用重新部署 */
-const DEFAULT_KV_ENDPOINT = 'https://cf-kv.bufanx.top';
-const KV_SECRET_KEY = 'relay_token';
-/** 密钥缓存时长（秒），kv-manager 改完最多这么久生效 */
-const SECRET_TTL = 60;
-
-let secretCache = { secret: '', exp: 0 };
-
 async function hmacHex(secret, message) {
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey(
@@ -63,55 +55,9 @@ async function verifyToken(secret, path, token) {
   return expected === parts[1];
 }
 
-/** 从 kv-manager 取访问密钥；没配 KV_APPID / KV_TOKEN 时返回空串（不校验） */
-async function resolveSecret(context) {
-  const env = context.env || {};
-  const appid = String(env.KV_APPID || '').trim();
-  const key = String(env.KV_TOKEN || '').trim();
-  if (!appid || !key) return { secret: '' };
-
-  if (secretCache.exp > Date.now()) return { secret: secretCache.secret };
-
-  const endpoint = String(env.KV_ENDPOINT || DEFAULT_KV_ENDPOINT).replace(/\/+$/, '');
-  const source = `${endpoint}/v1/${encodeURIComponent(appid)}/${KV_SECRET_KEY}`;
-
-  let response;
-  try {
-    response = await fetch(source, {
-      headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
-    });
-  } catch (error) {
-    return { error: secretError(`读取密钥失败：${error.message}`, source) };
-  }
-
-  if (!response.ok) {
-    const hint = response.status === 404
-      ? `先在 kv-manager 写入 ${appid}/${KV_SECRET_KEY}`
-      : '检查 KV_APPID 与 KV_TOKEN 是否属于同一个应用';
-    return { error: secretError(`kv-manager 返回 ${response.status}`, source, hint) };
-  }
-
-  let secret = '';
-  try {
-    const data = await response.json();
-    secret = String((data && data.value) || '').trim();
-  } catch {
-    secret = '';
-  }
-  if (!secret) return { error: secretError('密钥为空', source, `检查 ${appid}/${KV_SECRET_KEY} 的值`) };
-
-  secretCache = { secret, exp: Date.now() + SECRET_TTL * 1000 };
-  return { secret };
-}
-
-function secretError(error, source, hint = '检查 kv-manager 状态与出网') {
-  return json({ error, source, hint }, 503);
-}
-
 /** token 有两种：固定密钥（脚本用）、带时效的签名（页面用），返回 null 表示放行 */
 async function checkAccess(context, url) {
-  const { secret, error } = await resolveSecret(context);
-  if (error) return error;
+  const secret = (context.env && context.env.RELAY_TOKEN) || '';
   if (!secret) return null;
 
   const token = (url.searchParams.get('token') || '').trim();
@@ -121,7 +67,7 @@ async function checkAccess(context, url) {
   return json(
     {
       error: '缺少或过期的 token',
-      hint: '页面会自动到 /d/sign 取签名；脚本直接带长期密钥：&token=<kv-manager 里 relay_token 的值>',
+      hint: '页面会自动到 /d/sign 取签名；脚本直接带固定密钥：&token=<RELAY_TOKEN>',
       usage: USAGE,
     },
     401,
@@ -137,8 +83,7 @@ export async function onSign(context) {
   }
 
   const url = new URL(request.url);
-  const { secret, error } = await resolveSecret(context);
-  if (error) return error;
+  const secret = (context.env && context.env.RELAY_TOKEN) || '';
 
   let path = (url.searchParams.get('path') || '').trim();
   if (!path) {
