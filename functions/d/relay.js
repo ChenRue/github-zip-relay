@@ -4,6 +4,7 @@
  * 路由：
  *   /d/<owner>/<repo>[/<ref>][.zip|.tar.gz]          路径形式
  *   /d?url=<完整 GitHub 链接>&token=<访问密钥>      查询形式，只接受 url 与 token
+ *   POST /d/sign                                     页面用，为下载路径签发时效 token
  */
 
 const UPSTREAM = 'https://codeload.github.com';
@@ -273,11 +274,14 @@ function getCache() {
 export async function onRequest(context) {
   const { request } = context;
 
+  const url = new URL(request.url);
+
+  // [[default]].js 会抢在 sign.js 前面匹配 /d/sign，签名接口在这里分流
+  if (stripMount(url.pathname).replace(/\/+$/, '') === 'sign') return onSign(context);
+
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
   }
-
-  const url = new URL(request.url);
 
   const denied = await checkAccess(context, url);
   if (denied) return denied;
